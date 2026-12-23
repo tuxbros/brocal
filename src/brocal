@@ -1,0 +1,805 @@
+#!/usr/bin/python3
+# BroCal - Frosted Icy Winter calendar popup for Xfce
+# Copyright (c) 2026 Tux Bros - MIT License
+"""BroCal: a GTK3 frosted-glass calendar popup for the Xfce panel."""
+
+import calendar
+import datetime as dt
+import json
+import os
+import socket
+import sys
+import tempfile
+import uuid
+
+VERSION = "1.0.0"
+APP_ID = "org.tuxbros.BroCal"
+MONTHS = ["January", "February", "March", "April", "May", "June", "July",
+          "August", "September", "October", "November", "December"]
+WEEKDAYS = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
+
+# ---------------------------------------------------------------- logic
+
+
+def month_grid(year, month):
+    """Return a Monday-first list of weeks (5 or 6) of datetime.date."""
+    first = dt.date(year, month, 1)
+    start = first - dt.timedelta(days=first.weekday())
+    days_in = calendar.monthrange(year, month)[1]
+    total = first.weekday() + days_in
+    rows = (total + 6) // 7
+    return [[start + dt.timedelta(days=r * 7 + c) for c in range(7)]
+            for r in range(rows)]
+
+
+def iso_week(date):
+    return date.isocalendar()[1]
+
+
+def shift_month(year, month, delta):
+    idx = year * 12 + (month - 1) + delta
+    return idx // 12, idx % 12 + 1
+
+
+def year_range(year):
+    """12-year block containing year (aligned to multiples of 12)."""
+    start = year - (year % 12)
+    return list(range(start, start + 12))
+
+
+def data_dir():
+    base = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+    return os.path.join(base, "brocal")
+
+
+def socket_path():
+    run = os.environ.get("XDG_RUNTIME_DIR")
+    if run and os.path.isdir(run):
+        return os.path.join(run, "brocal.sock")
+    return "/tmp/brocal-%d.sock" % os.getuid()
+
+
+class NotesStore:
+    """Day notes kept in notes.json as {"YYYY-MM-DD": [{"id", "text"}]}."""
+
+    def __init__(self, path=None, persist=True):
+        self.path = path or os.path.join(data_dir(), "notes.json")
+        self.persist = persist
+        self.data = {}
+        if persist:
+            self.load()
+
+    def load(self):
+        try:
+            with open(self.path, encoding="utf-8") as fh:
+                raw = json.load(fh)
+            if isinstance(raw, dict):
+                self.data = {k: [n for n in v if isinstance(n, dict) and "text" in n]
+                             for k, v in raw.items() if isinstance(v, list)}
+        except (OSError, ValueError):
+            self.data = {}
+
+    def save(self):
+        if not self.persist:
+            return
+        folder = os.path.dirname(self.path)
+        os.makedirs(folder, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".notes-", suffix=".json", dir=folder)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(self.data, fh, ensure_ascii=False, indent=2, sort_keys=True)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, self.path)
+        except BaseException:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+            raise
+
+    @staticmethod
+    def key(date):
+        return date.isoformat()
+
+    def get(self, date):
+        return list(self.data.get(self.key(date), []))
+
+    def has(self, date):
+        return bool(self.data.get(self.key(date)))
+
+    def add(self, date, text):
+        text = (text or "").strip()
+        if not text:
+            return None
+        note = {"id": uuid.uuid4().hex[:10], "text": text}
+        self.data.setdefault(self.key(date), []).append(note)
+        self.save()
+        return note
+
+    def delete(self, date, note_id):
+        k = self.key(date)
+        notes = self.data.get(k, [])
+        kept = [n for n in notes if n.get("id") != note_id]
+        if len(kept) == len(notes):
+            return False
+        if kept:
+            self.data[k] = kept
+        else:
+            self.data.pop(k, None)
+        self.save()
+        return True
+
+
+def toggle_existing(path=None):
+    """If a BroCal popup is running, ask it to close. Returns True if so."""
+    path = path or socket_path()
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(1.0)
+    try:
+        s.connect(path)
+        s.sendall(b"toggle\n")
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def bind_instance(path=None):
+    path = path or socket_path()
+    if os.path.exists(path):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(path)
+    os.chmod(path, 0o600)
+    srv.listen(4)
+    return srv
+
+
+CSS = b"""
+window.brocal { background-color: transparent; }
+.card {
+  background-color: rgba(236, 244, 251, 0.90);
+  border: 1px solid rgba(255, 255, 255, 0.95);
+  border-radius: 22px;
+  box-shadow: inset 0 1px rgba(255, 255, 255, 0.9);
+  padding: 20px 20px 18px 20px;
+}
+.title { font-size: 19pt; font-weight: 800; color: #0f1f3a; }
+.subtitle { font-size: 9.5pt; color: #4a6a8c; }
+button { background-image: none; text-shadow: none; -gtk-icon-shadow: none; box-shadow: none; }
+.pill {
+  background-color: rgba(255,255,255,0.85); color: #1e3a5f;
+  border: 1px solid rgba(160,190,220,0.7); border-radius: 12px;
+  padding: 3px 12px; min-height: 22px; font-size: 9.5pt;
+}
+.pill:hover { background-color: #ffffff; }
+.pill:checked { background-color: #0284c7; color: #ffffff; border-color: #0284c7; }
+.snow {
+  background-color: rgba(186, 222, 245, 0.95); color: #0369a1;
+  border: 1px solid rgba(125,185,225,0.9); border-radius: 12px;
+  padding: 3px 9px; min-height: 22px;
+}
+.segment { background-color: rgba(196, 220, 240, 0.75); border-radius: 11px; padding: 3px; }
+.seg {
+  background-color: transparent; border: none; border-radius: 8px;
+  color: #3b5878; padding: 3px 14px; font-size: 9.5pt; min-height: 20px;
+}
+.seg:checked { background-color: #ffffff; color: #0369a1; font-weight: 700; }
+.nav {
+  background-color: rgba(255,255,255,0.85); border: 1px solid rgba(170,198,225,0.8);
+  border-radius: 10px; color: #1e3a5f; padding: 3px 9px; min-height: 22px; font-weight: 700;
+}
+.nav:hover { background-color: #ffffff; }
+.panel {
+  background-color: rgba(250, 253, 255, 0.72);
+  border: 1px solid rgba(255,255,255,0.95); border-radius: 16px; padding: 8px 10px;
+}
+.weekend { background-color: rgba(200, 228, 247, 0.75); border-radius: 12px; }
+.vdiv { background-color: rgba(150, 180, 210, 0.55); min-width: 1px; margin: 6px 3px; }
+.dow { font-size: 9pt; font-weight: 700; color: #4a6a8c; }
+.dow.we { color: #0369a1; }
+.day {
+  background-color: transparent; border: none; border-radius: 10px;
+  color: #0f1f3a; padding: 0; min-width: 40px; min-height: 40px; font-size: 11pt;
+}
+.day:hover { background-color: rgba(255,255,255,0.8); }
+.day.we { color: #0369a1; }
+.day.other { color: rgba(80,110,140,0.38); }
+.day.selected { border: 2px solid rgba(2,132,199,0.75); }
+.day.today {
+  background-image: linear-gradient(135deg, #0ea5e9, #4f46e5);
+  color: #ffffff; font-weight: 800; border: none;
+  box-shadow: 0 0 0 2px rgba(56,189,248,0.35);
+}
+.dot { font-size: 5pt; color: #7c3aed; }
+.today .dot { color: #ffffff; }
+.cell {
+  background-color: transparent; border: none; border-radius: 12px;
+  color: #0f1f3a; font-size: 11pt; min-height: 52px;
+}
+.cell:hover { background-color: rgba(255,255,255,0.85); }
+.cell.current {
+  background-image: linear-gradient(135deg, #0ea5e9, #4f46e5);
+  color: #ffffff; font-weight: 800;
+}
+.notes-title { font-weight: 800; color: #0f1f3a; font-size: 10.5pt; }
+.note { color: #1b2e4a; font-size: 10pt; }
+.notes-empty { color: #6b87a6; font-size: 9.5pt; font-style: italic; }
+.ndot-a { color: #0284c7; font-size: 8pt; }
+.ndot-b { color: #7c3aed; font-size: 8pt; }
+.del { background-color: transparent; border: none; color: #6b87a6; padding: 0 6px; min-height: 18px; }
+.del:hover { color: #dc2626; }
+.inputbar {
+  background-color: rgba(255,255,255,0.8); border: 1px solid rgba(125,185,225,0.9);
+  border-radius: 13px; padding: 3px 4px 3px 10px;
+}
+.inputbar entry {
+  background-color: transparent; border: none; box-shadow: none;
+  color: #0f1f3a; min-height: 26px; font-size: 10pt;
+}
+.add {
+  background-color: #0284c7; color: #ffffff; border: none; border-radius: 9px;
+  font-weight: 800; padding: 3px 11px; min-height: 22px;
+}
+.add:hover { background-color: #0369a1; }
+"""
+
+
+def build_app():
+    import gi
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
+    from gi.repository import Gdk, GLib, Gtk
+
+    class BroCal(Gtk.Window):
+        WIDTH, HEIGHT = 460, 640
+
+        def __init__(self, store, today=None, center=False, server=None):
+            super().__init__(title="BroCal")
+            self.store = store
+            self.today = today or dt.date.today()
+            self.selected = self.today
+            self.year, self.month = self.today.year, self.today.month
+            self.years_base = self.today.year
+            self.pinned = False
+            self.dialog_open = False
+            self.center = center
+            self.server = server
+            self._close_id = None
+            self._seg_lock = False
+
+            self.set_icon_name("brocal")
+            self.set_decorated(False)
+            self.set_resizable(False)
+            self.set_app_paintable(True)
+            self.set_skip_taskbar_hint(True)
+            self.set_skip_pager_hint(True)
+            self.set_type_hint(Gdk.WindowTypeHint.DIALOG)
+            self.stick()
+            self.set_keep_above(True)
+            self.get_style_context().add_class("brocal")
+            screen = self.get_screen()
+            visual = screen.get_rgba_visual()
+            if visual is not None and screen.is_composited():
+                self.set_visual(visual)
+            self.connect("draw", self.on_draw)
+            self.connect("key-press-event", self.on_key)
+            self.connect("focus-out-event", self.on_focus_out)
+            self.connect("focus-in-event", self.on_focus_in)
+            self.connect("destroy", self.on_destroy)
+
+            self.card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+            self.card.get_style_context().add_class("card")
+            self.add(self.card)
+            self.build_header()
+            self.build_toolbar()
+            self.stack = Gtk.Stack()
+            self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+            self.stack.set_transition_duration(120)
+            self.build_days()
+            self.build_months()
+            self.build_years()
+            self.card.pack_start(self.stack, False, False, 0)
+            self.build_notes()
+            self.set_size_request(self.WIDTH, -1)
+            self.refresh()
+            if server is not None:
+                GLib.io_add_watch(server.fileno(), GLib.IO_IN, self.on_socket)
+
+        # ---- drawing / placement
+        def on_draw(self, _w, cr):
+            import cairo
+            cr.set_operator(cairo.OPERATOR_SOURCE)
+            cr.set_source_rgba(0, 0, 0, 0)
+            cr.paint()
+            cr.set_operator(cairo.OPERATOR_OVER)
+            return False
+
+        def place(self):
+            w, h = self.get_size()
+            if self.center:
+                self.set_position(Gtk.WindowPosition.CENTER)
+                return None
+            x, y = self.compute_position(w, h)
+            self.move(x, y)
+            return x, y
+
+        def compute_position(self, w, h, margin=12):
+            display = Gdk.Display.get_default()
+            mon = display.get_primary_monitor() or display.get_monitor(0)
+            wa = mon.get_workarea()
+            return (wa.x + wa.width - w - margin, wa.y + wa.height - h - margin)
+
+        # ---- header
+        def build_header(self):
+            row = Gtk.Box(spacing=8)
+            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            self.title_lbl = Gtk.Label(xalign=0)
+            self.title_lbl.get_style_context().add_class("title")
+            self.sub_lbl = Gtk.Label(xalign=0)
+            self.sub_lbl.get_style_context().add_class("subtitle")
+            col.pack_start(self.title_lbl, False, False, 0)
+            col.pack_start(self.sub_lbl, False, False, 0)
+            row.pack_start(col, True, True, 0)
+            self.pin_btn = Gtk.ToggleButton(label="Pin")
+            self.pin_btn.get_style_context().add_class("pill")
+            self.pin_btn.set_valign(Gtk.Align.START)
+            self.pin_btn.set_tooltip_text("Keep BroCal open")
+            self.pin_btn.connect("toggled", self.on_pin)
+            snow = Gtk.Button(label="\u2744")
+            snow.get_style_context().add_class("snow")
+            snow.set_valign(Gtk.Align.START)
+            snow.set_tooltip_text("About BroCal")
+            snow.connect("clicked", self.on_about)
+            row.pack_end(snow, False, False, 0)
+            row.pack_end(self.pin_btn, False, False, 0)
+            self.card.pack_start(row, False, False, 0)
+
+        def build_toolbar(self):
+            row = Gtk.Box(spacing=6)
+            seg = Gtk.Box(spacing=2)
+            seg.get_style_context().add_class("segment")
+            self.seg_btns = {}
+            for name in ("Days", "Months", "Years"):
+                b = Gtk.ToggleButton(label=name)
+                b.get_style_context().add_class("seg")
+                b.connect("toggled", self.on_seg, name.lower())
+                seg.pack_start(b, False, False, 0)
+                self.seg_btns[name.lower()] = b
+            row.pack_start(seg, False, False, 0)
+            nxt = Gtk.Button(label="\u203a")
+            today = Gtk.Button(label="Today")
+            prev = Gtk.Button(label="\u2039")
+            for b in (nxt, today, prev):
+                b.get_style_context().add_class("nav")
+                row.pack_end(b, False, False, 0)
+            prev.connect("clicked", lambda *_: self.step(-1))
+            nxt.connect("clicked", lambda *_: self.step(1))
+            today.connect("clicked", lambda *_: self.go_today())
+            self.card.pack_start(row, False, False, 0)
+
+        # ---- days
+        def build_days(self):
+            ev = Gtk.EventBox()
+            ev.add_events(Gdk.EventMask.SCROLL_MASK | Gdk.EventMask.SMOOTH_SCROLL_MASK)
+            ev.connect("scroll-event", self.on_scroll)
+            outer = Gtk.Box()
+            outer.get_style_context().add_class("panel")
+            ev.add(outer)
+            self.wd_grid = Gtk.Grid(row_spacing=4, column_spacing=4, column_homogeneous=True)
+            self.we_grid = Gtk.Grid(row_spacing=4, column_spacing=4, column_homogeneous=True)
+            webox = Gtk.Box()
+            webox.get_style_context().add_class("weekend")
+            webox.pack_start(self.we_grid, True, True, 3)
+            div = Gtk.Box()
+            div.get_style_context().add_class("vdiv")
+            outer.pack_start(self.wd_grid, True, True, 0)
+            outer.pack_start(div, False, False, 0)
+            outer.pack_start(webox, False, False, 0)
+            for c, name in enumerate(WEEKDAYS):
+                lbl = Gtk.Label(label=name)
+                lbl.set_size_request(-1, 26)
+                lbl.get_style_context().add_class("dow")
+                if c >= 5:
+                    lbl.get_style_context().add_class("we")
+                    self.we_grid.attach(lbl, c - 5, 0, 1, 1)
+                else:
+                    self.wd_grid.attach(lbl, c, 0, 1, 1)
+            self.day_cells = []
+            for r in range(6):
+                row = []
+                for c in range(7):
+                    btn = Gtk.Button()
+                    btn.get_style_context().add_class("day")
+                    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+                    box.set_valign(Gtk.Align.CENTER)
+                    num = Gtk.Label()
+                    dot = Gtk.Label()
+                    dot.get_style_context().add_class("dot")
+                    dot.set_size_request(-1, 6)
+                    box.pack_start(Gtk.Box(), False, False, 3)
+                    box.pack_start(num, False, False, 0)
+                    box.pack_start(dot, False, False, 0)
+                    btn.add(box)
+                    btn.set_size_request(40, 42)
+                    btn.connect("clicked", self.on_day)
+                    btn._num, btn._dot, btn._date = num, dot, None
+                    grid = self.we_grid if c >= 5 else self.wd_grid
+                    grid.attach(btn, c - 5 if c >= 5 else c, r + 1, 1, 1)
+                    row.append(btn)
+                self.day_cells.append(row)
+            self.stack.add_named(ev, "days")
+
+        def _cell_grid(self, name, labels, handler):
+            grid = Gtk.Grid(row_spacing=8, column_spacing=8,
+                            row_homogeneous=True, column_homogeneous=True)
+            panel = Gtk.Box()
+            panel.get_style_context().add_class("panel")
+            panel.pack_start(grid, True, True, 4)
+            cells = []
+            for i, text in enumerate(labels):
+                b = Gtk.Button(label=text)
+                b.get_style_context().add_class("cell")
+                b.connect("clicked", handler, i)
+                grid.attach(b, i % 4, i // 4, 1, 1)
+                cells.append(b)
+            self.stack.add_named(panel, name)
+            return cells
+
+        def build_months(self):
+            self.month_cells = self._cell_grid(
+                "months", [m[:3] for m in MONTHS], self.on_month)
+
+        def build_years(self):
+            self.year_cells = self._cell_grid("years", [""] * 12, self.on_year)
+
+        # ---- notes
+        def build_notes(self):
+            panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            panel.get_style_context().add_class("panel")
+            self.notes_title = Gtk.Label(xalign=0)
+            self.notes_title.get_style_context().add_class("notes-title")
+            panel.pack_start(self.notes_title, False, False, 4)
+            self.notes_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            self.notes_box.set_size_request(-1, 64)
+            panel.pack_start(self.notes_box, False, False, 0)
+            bar = Gtk.Box(spacing=4)
+            bar.get_style_context().add_class("inputbar")
+            self.entry = Gtk.Entry()
+            self.entry.set_has_frame(False)
+            self.entry.connect("activate", self.on_add)
+            add = Gtk.Button(label="+ Add")
+            add.get_style_context().add_class("add")
+            add.connect("clicked", self.on_add)
+            bar.pack_start(self.entry, True, True, 0)
+            bar.pack_start(add, False, False, 0)
+            panel.pack_start(bar, False, False, 4)
+            self.card.pack_start(panel, False, False, 0)
+
+        # ---- state
+        def view(self):
+            return self.stack.get_visible_child_name() or "days"
+
+        def set_view(self, name):
+            self.stack.set_visible_child_name(name)
+            self._seg_lock = True
+            for k, b in self.seg_btns.items():
+                b.set_active(k == name)
+            self._seg_lock = False
+            self.refresh()
+
+        def step(self, delta):
+            v = self.view()
+            if v == "days":
+                self.year, self.month = shift_month(self.year, self.month, delta)
+            elif v == "months":
+                self.year += delta
+            else:
+                self.years_base += 12 * delta
+            self.refresh()
+
+        def go_today(self):
+            self.today = dt.date.today() if not getattr(self, "fixed_today", False) else self.today
+            self.year, self.month = self.today.year, self.today.month
+            self.years_base = self.today.year
+            self.selected = self.today
+            self.set_view("days")
+
+        def select(self, date):
+            self.selected = date
+            if (date.year, date.month) != (self.year, self.month):
+                self.year, self.month = date.year, date.month
+            self.refresh()
+
+        def refresh(self):
+            v = self.view()
+            if v == "days":
+                self.title_lbl.set_text("%s %d" % (MONTHS[self.month - 1], self.year))
+            elif v == "months":
+                self.title_lbl.set_text(str(self.year))
+            else:
+                yr = year_range(self.years_base)
+                self.title_lbl.set_text("%d \u2013 %d" % (yr[0], yr[-1]))
+            self.sub_lbl.set_text("Week %d \u00b7 Frosted Icy Winter" % iso_week(self.selected))
+            weeks = month_grid(self.year, self.month)
+            for r, row in enumerate(self.day_cells):
+                for c, btn in enumerate(row):
+                    ctx = btn.get_style_context()
+                    for cls in ("other", "today", "selected", "we"):
+                        ctx.remove_class(cls)
+                    if r >= len(weeks):
+                        btn.set_visible(False)
+                        btn.set_no_show_all(True)
+                        btn._date = None
+                        continue
+                    btn.set_no_show_all(False)
+                    btn.set_visible(True)
+                    btn.show_all()
+                    d = weeks[r][c]
+                    btn._date = d
+                    btn._num.set_text(str(d.day))
+                    btn._dot.set_text("\u25cf" if self.store.has(d) else "")
+                    if c >= 5:
+                        ctx.add_class("we")
+                    if d.month != self.month:
+                        ctx.add_class("other")
+                    if d == self.today:
+                        ctx.add_class("today")
+                    elif d == self.selected:
+                        ctx.add_class("selected")
+            for i, b in enumerate(self.month_cells):
+                ctx = b.get_style_context()
+                if self.year == self.today.year and i + 1 == self.today.month:
+                    ctx.add_class("current")
+                else:
+                    ctx.remove_class("current")
+            for b, y in zip(self.year_cells, year_range(self.years_base)):
+                b.set_label(str(y))
+                b._year = y
+                ctx = b.get_style_context()
+                if y == self.today.year:
+                    ctx.add_class("current")
+                else:
+                    ctx.remove_class("current")
+            self._seg_lock = True
+            for k, b in self.seg_btns.items():
+                b.set_active(k == v)
+            self._seg_lock = False
+            self.refresh_notes()
+
+        def refresh_notes(self):
+            s = self.selected
+            self.notes_title.set_text("%s, %s %d \u00b7 Notes" % (
+                s.strftime("%A"), MONTHS[s.month - 1][:3], s.day))
+            self.entry.set_placeholder_text("Add a note for %s %d\u2026" % (
+                MONTHS[s.month - 1][:3], s.day))
+            for child in self.notes_box.get_children():
+                self.notes_box.remove(child)
+            notes = self.store.get(s)
+            if not notes:
+                lbl = Gtk.Label(label="No notes yet \u2014 add one below.", xalign=0)
+                lbl.get_style_context().add_class("notes-empty")
+                self.notes_box.pack_start(lbl, False, False, 4)
+            for i, n in enumerate(notes):
+                row = Gtk.Box(spacing=8)
+                dot = Gtk.Label(label="\u25cf")
+                dot.get_style_context().add_class("ndot-a" if i % 2 == 0 else "ndot-b")
+                txt = Gtk.Label(label=n["text"], xalign=0)
+                txt.set_line_wrap(True)
+                txt.set_max_width_chars(40)
+                txt.get_style_context().add_class("note")
+                rm = Gtk.Button(label="\u00d7")
+                rm.get_style_context().add_class("del")
+                rm.set_tooltip_text("Delete note")
+                rm.connect("clicked", self.on_delete, n.get("id"))
+                row.pack_start(dot, False, False, 2)
+                row.pack_start(txt, True, True, 0)
+                row.pack_end(rm, False, False, 0)
+                self.notes_box.pack_start(row, False, False, 1)
+            self.notes_box.show_all()
+
+        # ---- handlers
+        def on_seg(self, btn, name):
+            if self._seg_lock:
+                return
+            if btn.get_active():
+                if name == "years":
+                    self.years_base = self.year
+                self.set_view(name)
+            elif self.view() == name:
+                self._seg_lock = True
+                btn.set_active(True)
+                self._seg_lock = False
+
+        def on_day(self, btn):
+            if btn._date is not None:
+                self.select(btn._date)
+
+        def on_month(self, _b, i):
+            self.month = i + 1
+            self.set_view("days")
+
+        def on_year(self, b, _i):
+            self.year = b._year
+            self.set_view("months")
+
+        def on_scroll(self, _w, ev):
+            if ev.direction == Gdk.ScrollDirection.UP:
+                self.step(-1)
+            elif ev.direction == Gdk.ScrollDirection.DOWN:
+                self.step(1)
+            elif ev.direction == Gdk.ScrollDirection.SMOOTH:
+                ok, _dx, dy = ev.get_scroll_deltas()
+                self._acc = getattr(self, "_acc", 0.0) + dy
+                if abs(self._acc) >= 1.0:
+                    self.step(1 if self._acc > 0 else -1)
+                    self._acc = 0.0
+            return True
+
+        def on_add(self, *_a):
+            if self.store.add(self.selected, self.entry.get_text()):
+                self.entry.set_text("")
+                self.refresh()
+
+        def on_delete(self, _b, note_id):
+            if self.store.delete(self.selected, note_id):
+                self.refresh()
+
+        def on_pin(self, btn):
+            self.pinned = btn.get_active()
+            btn.set_label("Pinned" if self.pinned else "Pin")
+
+        def on_about(self, *_a):
+            self.dialog_open = True
+            dlg = Gtk.AboutDialog(transient_for=self, modal=True)
+            dlg.set_program_name("BroCal")
+            dlg.set_version(VERSION)
+            dlg.set_logo_icon_name("brocal")
+            dlg.set_comments("Frosted Icy Winter calendar popup for the Xfce panel.")
+            dlg.set_copyright("\u00a9 2026 Tux Bros")
+            dlg.set_authors(["Tux Bros"])
+            dlg.set_license_type(Gtk.License.MIT_X11)
+            dlg.set_website("https://github.com/tuxbros/brocal")
+            dlg.run()
+            dlg.destroy()
+            self.dialog_open = False
+            self.present()
+
+        def on_key(self, _w, ev):
+            if ev.keyval == Gdk.KEY_Escape and not self.pinned:
+                self.close_popup()
+                return True
+            return False
+
+        def on_focus_in(self, *_a):
+            if self._close_id:
+                GLib.source_remove(self._close_id)
+                self._close_id = None
+            return False
+
+        def on_focus_out(self, *_a):
+            if self.pinned or self.dialog_open:
+                return False
+            if self._close_id:
+                GLib.source_remove(self._close_id)
+            self._close_id = GLib.timeout_add(180, self._maybe_close)
+            return False
+
+        def _maybe_close(self):
+            self._close_id = None
+            if not (self.pinned or self.dialog_open or self.is_active()):
+                self.close_popup()
+            return False
+
+        def should_close_on_toggle(self):
+            return True
+
+        def close_popup(self):
+            self.destroy()
+
+        def on_socket(self, fd, _cond):
+            try:
+                conn, _ = self.server.accept()
+                msg = conn.recv(64)
+                conn.close()
+            except OSError:
+                return True
+            if msg.startswith(b"toggle"):
+                self.close_popup()
+                return False
+            return True
+
+        def on_destroy(self, *_a):
+            if self.server is not None:
+                try:
+                    self.server.close()
+                    os.unlink(socket_path())
+                except OSError:
+                    pass
+            Gtk.main_quit()
+
+        # ---- screenshot
+        def snapshot(self, path, pad=40):
+            import cairo
+            alloc = self.card.get_allocation()
+            w, h = alloc.width + pad * 2 + 140, alloc.height + pad * 2 + 40
+            surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+            cr = cairo.Context(surf)
+            g = cairo.LinearGradient(0, 0, w, h)
+            g.add_color_stop_rgb(0, 0.30, 0.50, 0.70)
+            g.add_color_stop_rgb(1, 0.55, 0.72, 0.86)
+            cr.set_source(g)
+            cr.paint()
+            cr.set_source_rgba(1, 1, 1, 0.25)
+            cr.move_to(0, h * 0.75)
+            cr.line_to(w * 0.25, h * 0.45)
+            cr.line_to(w * 0.55, h * 0.8)
+            cr.line_to(w, h * 0.5)
+            cr.line_to(w, h)
+            cr.line_to(0, h)
+            cr.fill()
+            cr.set_source_rgba(0.78, 0.87, 0.94, 0.95)
+            cr.rectangle(0, h - 34, w, 34)
+            cr.fill()
+            cr.save()
+            cr.translate(w - alloc.width - pad + 20, h - 34 - alloc.height - 12)
+            self.card.draw(cr)
+            cr.restore()
+            surf.write_to_png(path)
+
+    return Gtk, GLib, BroCal
+
+
+def main(argv=None):
+    import argparse
+    p = argparse.ArgumentParser(prog="brocal", description="Frosted Icy Winter calendar popup for Xfce.")
+    p.add_argument("--center", action="store_true", help="open centred instead of bottom-right")
+    p.add_argument("--preview", action="store_true", help="show sample notes without touching notes.json")
+    p.add_argument("--screenshot", metavar="PNG", help=argparse.SUPPRESS)
+    p.add_argument("--version", action="version", version="BroCal " + VERSION)
+    args = p.parse_args(argv)
+
+    if not args.screenshot and toggle_existing():
+        return 0
+    Gtk, GLib, BroCal = build_app()
+    from gi.repository import Gdk
+    Gtk.Window.set_default_icon_name("brocal")
+    prov = Gtk.CssProvider()
+    prov.load_from_data(CSS)
+    Gtk.StyleContext.add_provider_for_screen(
+        Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+    if args.preview or args.screenshot:
+        store = NotesStore(persist=False)
+        today = dt.date.today()
+        store.add(today, "Update the system")
+        store.add(today, "Parcel delivery")
+        store.add(today + dt.timedelta(days=2), "Christmas Eve dinner")
+        store.add(today + dt.timedelta(days=5), "Sunday measurements")
+    else:
+        store = NotesStore()
+    server = None
+    if not args.screenshot:
+        try:
+            server = bind_instance()
+        except OSError:
+            server = None
+    win = BroCal(store, center=args.center, server=server)
+    win.show_all()
+    win.place()
+    win.present()
+    if args.screenshot:
+        def shot():
+            win.snapshot(args.screenshot)
+            win.destroy()
+            return False
+        GLib.timeout_add(600, shot)
+    Gtk.main()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

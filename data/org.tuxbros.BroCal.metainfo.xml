@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>org.tuxbros.BroCal</id>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <name>BroCal</name>
+  <summary>Frosted glass calendar popup for the Xfce panel</summary>
+  <developer id="io.github.tuxbros">
+    <name>Tux Bros</name>
+  </developer>
+  <description>
+    <p>
+      BroCal is a small GTK3 calendar popup for Debian and Xfce. It opens in the
+      bottom-right corner above the panel clock as a rounded, semi-transparent
+      Frosted Icy Winter card and closes when you click outside it.
+    </p>
+    <ul>
+      <li>Monday-first month grid with ISO week numbers and a highlighted weekend column</li>
+      <li>Days, Months and Years views with mouse wheel navigation</li>
+      <li>Local day notes with dot markers, stored in a plain JSON file</li>
+      <li>Pin button to keep the popup open while planning</li>
+      <li>Running the command again closes the open popup</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">brocal.desktop</launchable>
+  <url type="homepage">https://github.com/tuxbros/brocal</url>
+  <provides>
+    <binary>brocal</binary>
+  </provides>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="1.0.0" date="2026-12-22">
+      <description>
+        <p>Initial release.</p>
+      </description>
+    </release>
+  </releases>
+</component>

@@ -1,0 +1,12 @@
+#!/usr/bin/make -f
+
+%:
+	dh $@
+
+override_dh_auto_install:
+	install -D -m 0755 src/brocal debian/brocal/usr/bin/brocal
+	install -D -m 0644 data/brocal.desktop debian/brocal/usr/share/applications/brocal.desktop
+	install -D -m 0644 data/brocal.svg debian/brocal/usr/share/icons/hicolor/scalable/apps/brocal.svg
+	install -D -m 0644 data/brocal-48.png debian/brocal/usr/share/icons/hicolor/48x48/apps/brocal.png
+	install -D -m 0644 data/brocal-128.png debian/brocal/usr/share/icons/hicolor/128x128/apps/brocal.png
+	install -D -m 0644 data/org.tuxbros.BroCal.metainfo.xml debian/brocal/usr/share/metainfo/org.tuxbros.BroCal.metainfo.xml

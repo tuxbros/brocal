@@ -1,0 +1,12 @@
+build/
+__pycache__/
+*.pyc
+*.deb
+*.buildinfo
+*.changes
+debian/.debhelper/
+debian/brocal/
+debian/files
+debian/*.substvars
+debian/*.log
+debian/debhelper-build-stamp

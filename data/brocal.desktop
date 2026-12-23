@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=BroCal
+GenericName=Calendar Popup
+Comment=Frosted glass calendar popup with local day notes for the Xfce panel
+Exec=brocal
+Icon=brocal
+Terminal=false
+Categories=Utility;Calendar;GTK;
+Keywords=calendar;date;clock;notes;panel;
+StartupNotify=false
+StartupWMClass=brocal

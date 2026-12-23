@@ -1,0 +1,39 @@
+.TH BROCAL 1 "December 2026" "BroCal 1.0.0" "User Commands"
+.SH NAME
+brocal \- frosted glass calendar popup for the Xfce panel
+.SH SYNOPSIS
+.B brocal
+[\fB\-\-center\fR] [\fB\-\-preview\fR] [\fB\-\-version\fR]
+.SH DESCRIPTION
+.B BroCal
+is a GTK3 calendar popup for Debian and Xfce. It opens as a rounded,
+semi-transparent card in the bottom-right corner of the primary monitor,
+just above the panel.
+.PP
+The Days view shows a Monday-first month grid with the current ISO week,
+a highlighted weekend column and dots under days that have notes. The
+Months and Years views allow quick jumps. Use the arrow buttons or the
+mouse wheel to change month, and Today to return to the current date.
+.PP
+Click a day to show its notes. Type a note and press Enter or Add to save
+it. The popup closes on Escape or when it loses focus, unless Pin is
+active. Running
+.B brocal
+again while the popup is open closes it, so the command can be bound to
+the panel clock or a keyboard shortcut.
+.SH OPTIONS
+.TP
+.B \-\-center
+Open the popup in the centre of the screen.
+.TP
+.B \-\-preview
+Show sample notes without reading or changing the notes file.
+.TP
+.B \-\-version
+Show version information and exit.
+.SH FILES
+.TP
+.I ~/.local/share/brocal/notes.json
+Day notes, keyed by ISO date.
+.SH AUTHOR
+Tux Bros
